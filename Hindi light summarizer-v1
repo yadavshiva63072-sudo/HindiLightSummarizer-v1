@@ -1,0 +1,106 @@
+HindiLightSummarizer-v1/
+├─ README.md
+├─ model_card.md
+├─ requirements.txt
+├─ train.py
+├─ inference.py
+├─ app.py            # Flask demo
+├─ sample_data/
+│   ├─ train.csv
+│   └─ eval.csv
+├─ examples/
+│   └─ example_input.txt
+└─ LICENSE
+transformers==4.40.0
+datasets==2.10.0
+torch>=1.12
+sentencepiece
+flask
+evaluate
+rouge_score
+gradio    # optional demo
+# train.py
+from datasets import load_dataset
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, Seq2SeqTrainingArguments, Seq2SeqTrainer
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--model_name", default="google/mt5-small")
+parser.add_argument("--train_file", default="sample_data/train.csv")
+parser.add_argument("--eval_file", default="sample_data/eval.csv")
+parser.add_argument("--output_dir", default="./output")
+args = parser.parse_args()
+
+# Load tokenizer + model
+tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+model = AutoModelForSeq2SeqLM.from_pretrained(args.model_name)
+
+# Simple CSV loader expecting columns: text, summary
+dataset = load_dataset('csv', data_files={"train": args.train_file, "validation": args.eval_file})
+
+def preprocess(examples):
+    inputs = examples['text']
+    model_inputs = tokenizer(inputs, max_length=512, truncation=True, padding="max_length")
+    with tokenizer.as_target_tokenizer():
+        labels = tokenizer(examples['summary'], max_length=128, truncation=True, padding="max_length")
+    model_inputs["labels"] = labels["input_ids"]
+    return model_inputs
+
+tokenized = dataset.map(preprocess, batched=True, remove_columns=dataset['train'].column_names)
+
+training_args = Seq2SeqTrainingArguments(
+    output_dir=args.output_dir,
+    evaluation_strategy="steps",
+    per_device_train_batch_size=4,
+    per_device_eval_batch_size=4,
+    predict_with_generate=True,
+    logging_steps=200,
+    save_steps=1000,
+    eval_steps=1000,
+    num_train_epochs=3,
+    fp16=False,
+)
+
+trainer = Seq2SeqTrainer(
+    model=model,
+    args=training_args,
+    train_dataset=tokenized["train"],
+    eval_dataset=tokenized["validation"],
+    tokenizer=tokenizer
+)
+
+trainer.train()
+trainer.save_model(args.output_dir)
+# inference.py
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+import sys
+
+model_dir = "./output"  # या huggingface repo id
+tokenizer = AutoTokenizer.from_pretrained(model_dir)
+model = AutoModelForSeq2SeqLM.from_pretrained(model_dir)
+
+def summarize(text, max_length=120):
+    inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512)
+    out = model.generate(**inputs, max_length=max_length, num_beams=4, early_stopping=True)
+    return tokenizer.decode(out[0], skip_special_tokens=True)
+
+if __name__ == "__main__":
+    text = open(sys.argv[1]).read() if len(sys.argv)>1 else "यह एक डिफ़ॉल्ट इनपुट टेक्स्ट है..."
+    print(summarize(text))
+# app.py
+from flask import Flask, request, jsonify
+from inference import summarize
+
+app = Flask(__name__)
+
+@app.route("/summarize", methods=["POST"])
+def api_summarize():
+    data = request.json
+    text = data.get("text","")
+    summary = summarize(text)
+    return jsonify({"summary": summary})
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=7860)
+text,summary
+"भारत में क्रिकेट बहुत लोकप्रिय खेल है। खिलाड़ी कई टूर्नामेंटों में हिस्सेदारी करते हैं...", "क्रिकेट भारत में सबसे लोकप्रिय खेल है।"
